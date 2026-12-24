@@ -1,161 +1,161 @@
 # Weft
 
-Editor de texto colaborativo *local-first*. Varias personas editan el mismo documento a la vez, también sin conexión, y al reconectar todas las réplicas llegan exactamente al mismo texto, sin perder ninguna edición y sin mezclar letra a letra lo que se escribió a la vez.
+A *local-first* collaborative text editor. Several people edit the same document at once, offline too, and when they reconnect every replica ends up with exactly the same text: no edit is lost, and text typed at the same time is never interleaved letter by letter.
 
-[![CI](https://github.com/Goti112/weft/actions/workflows/ci.yml/badge.svg)](https://github.com/Goti112/weft/actions/workflows/ci.yml)
+[![CI](https://github.com/Goti112/weft/actions/workflows/ci.yml/badge.svg)](https://github.com/Goti112/weft/actions/workflows/ci.yml) · [Español](README.es.md)
 
-### [▶ Probar la demo](https://goti112.github.io/weft/)
+### [▶ Try the demo](https://goti112.github.io/weft/)
 
-Pulsa **"▶ Escenario guiado"**: Ana y Bea se quedan sin red, escriben a la vez en el mismo sitio y, al volver, los tres editores convergen. También puedes cortar la red a mano, añadir latencia o duplicar y desordenar mensajes, y abrir el inspector. La demo es estática: el servidor de sincronización se ejecuta en tu navegador ([`LocalServer`](apps/web/src/sync/LocalServer.ts)), con el mismo protocolo que el servidor Java. Para la app completa, con documentos compartidos entre dispositivos, usa `docker compose up` (ver [Ejecutarlo](#ejecutarlo)).
+Press **"▶ Escenario guiado"** (guided scenario; the interface is in Spanish): Ana and Bea lose their connection, type in the same place at the same time and, once they are back, all three editors converge. You can also cut the network by hand, add latency, duplicate and reorder messages, and open the inspector. The demo is static: the sync server runs in your browser ([`LocalServer`](apps/web/src/sync/LocalServer.ts)) and speaks the same protocol as the Java server. For the full app, with documents shared between devices, use `docker compose up` (see [Running it](#running-it)).
 
-- **Un CRDT de texto escrito desde cero:** [Fugue](https://arxiv.org/abs/2305.00583) en TypeScript sin dependencias, verificado con tests de propiedades.
-- **Un servidor de sincronización en Java 21 + Spring Boot:** WebSocket, PostgreSQL, puesta al día incremental y reintentos idempotentes.
-- **Una demo que enseña las tripas:**
-  - tres editores en vivo, cada uno con un botón de "cortar red";
-  - un simulador de red: latencia, mensajes duplicados y desordenados;
-  - un inspector con cada mensaje del protocolo, el árbol Fugue con sus lápidas y los vectores de versión.
+- **A text CRDT written from scratch:** [Fugue](https://arxiv.org/abs/2305.00583) in TypeScript with no dependencies, checked with property-based tests.
+- **A sync server in Java 21 + Spring Boot:** WebSocket, PostgreSQL, incremental catch-up and idempotent retries.
+- **A demo that shows the internals:**
+  - three live editors, each with a button to cut its network;
+  - a network simulator: latency, duplicated and reordered messages;
+  - an inspector with every protocol message, the Fugue tree with its tombstones, and the version vectors.
 
-## Arquitectura
+## Architecture
 
 ```text
-┌──────────────────── Navegador (una réplica) ──────────────────────┐
+┌───────────────────── Browser (one replica) ───────────────────────┐
 │  React + CodeMirror 6                                             │
-│      │ ediciones                  ▲ cambios remotos (uno por lote)│
-│  @weft/crdt  FugueDoc ◄──────────► IndexedDB  (un registro por op,│
-│      │                                         marca de entrega)  │
-│  SyncClient  (cola de pendientes, marca, backoff, límite de ritmo)│
+│      │ edits                      ▲ remote changes (one per batch)│
+│  @weft/crdt  FugueDoc ◄──────────► IndexedDB  (one record per op, │
+│      │                                         delivery mark)     │
+│  SyncClient  (pending queue, mark, backoff, rate limit)           │
 └──────┼────────────────────────────────────────────────────────────┘
        │ WebSocket · JSON
-┌──────▼──────────── Servidor de sincronización (Java 21 · Spring) ─┐
-│  validar → deduplicar → asignar seq → ack → difundir · catch-up   │
-│  las ops son opacas: el servidor nunca interpreta ni fusiona texto│
+┌──────▼──────────── Sync server (Java 21 · Spring) ────────────────┐
+│  validate → deduplicate → assign seq → ack → broadcast · catch-up │
+│  ops are opaque: the server never interprets or merges text       │
 └──────┬────────────────────────────────────────────────────────────┘
        │
    PostgreSQL  ops(doc_id, seq, replica_id, counter, payload jsonb)
 ```
 
-## Decisiones de diseño
+## Design decisions
 
-**El CRDT vive solo en el cliente.** El servidor guarda y reenvía operaciones sin entenderlas. La lógica de fusión está en un único sitio ([`packages/crdt`](packages/crdt)), se puede testear de forma aislada y el servidor no necesita una copia en Java.
+**The CRDT lives only in the client.** The server stores and forwards operations without understanding them. The merge logic is in a single place ([`packages/crdt`](packages/crdt)), can be tested in isolation, and the server needs no Java copy of it.
 
-**Fugue en lugar de RGA.**
-- Los dos convergen, pero Fugue además garantiza *no intercalado máximo*. Si dos personas escriben "hola" y "adiós" en la misma posición, el resultado es `holaadiós` o `adióshola`, nunca `haodliaós`.
-- Cada unidad UTF-16 es un nodo del árbol con un id estable `(réplica, contador)`.
-- Los borrados dejan lápidas, para que su id siga sirviendo de ancla a inserciones concurrentes.
-- Ninguna edición parte un par sustituto, así que los emojis sobreviven a la edición concurrente.
+**Fugue instead of RGA.**
+- Both converge, but Fugue also guarantees *maximal non-interleaving*. If two people type "hello" and "bye" at the same position, the result is `hellobye` or `byehello`, never `hbelyleo`.
+- Each UTF-16 unit is a tree node with a stable id, `(replica, counter)`.
+- Deletions leave tombstones, so their ids can still anchor concurrent insertions.
+- No edit ever splits a surrogate pair, so emoji survive concurrent editing.
 
-**Búfer causal al que no le importa el orden de llegada.** Si a una op le falta su padre (o el carácter que borra), queda en espera indexada por el id que le falta. Cuando ese id se integra, se despiertan exactamente las ops que dependían de él. Reproducir 10.000 ops en orden inverso cuesta lo mismo que en orden. Véase [`FugueDoc.integrate`](packages/crdt/src/FugueDoc.ts).
+**A causal buffer that doesn't care about arrival order.** If an op is missing its parent (or the character it deletes), it waits, indexed by the id it needs. When that id is integrated, exactly the ops that depended on it wake up. Replaying 10,000 ops in reverse costs the same as in order. See [`FugueDoc.integrate`](packages/crdt/src/FugueDoc.ts).
 
-**Números de secuencia contiguos + marca de entrega.**
-- El servidor da a cada op guardada un `seq` por documento. Los duplicados no consumen número, así que los seq de un documento son siempre exactamente `1..head` ([`OpStore`](server/src/main/java/dev/weft/server/store/OpStore.java)).
-- El cliente recuerda el mayor `n` tal que ha recibido todos los seq hasta `n`. Los que llegan por delante de un hueco esperan a que se rellene ([`SyncClient`](apps/web/src/sync/SyncClient.ts)).
-- Al reconectar, el cliente envía esa marca y el servidor solo devuelve lo que falta. Sigue siendo correcto aunque los mensajes se hayan desordenado, duplicado o perdido justo antes de una desconexión.
+**Contiguous sequence numbers + a delivery mark.**
+- The server gives each stored op a per-document `seq`. Duplicates don't use up a number, so a document's seqs are always exactly `1..head` ([`OpStore`](server/src/main/java/dev/weft/server/store/OpStore.java)).
+- The client remembers the largest `n` such that it has received every seq up to `n`. Those that arrive ahead of a gap wait for it to be filled ([`SyncClient`](apps/web/src/sync/SyncClient.ts)).
+- On reconnecting, the client sends that mark and the server returns only what is missing. This stays correct even if messages were reordered, duplicated or lost just before a disconnection.
 
-**Idempotente de punta a punta.**
-- `(doc, réplica, contador)` es único en PostgreSQL.
-- El servidor confirma todas las ops de un lote, también las que ya tenía.
-- El CRDT ignora las ops que ya ha aplicado.
+**Idempotent end to end.**
+- `(doc, replica, counter)` is unique in PostgreSQL.
+- The server acknowledges every op in a batch, including those it already had.
+- The CRDT ignores ops it has already applied.
 
-Así, cualquier mensaje se puede reintentar o entregar dos veces sin problema, y no hace falta una entrega *exactly-once*.
+Any message can therefore be retried or delivered twice without harm, and *exactly-once* delivery isn't needed.
 
-**Guardar antes de enviar.**
-- Una edición local se escribe en IndexedDB antes de mandarse. Recargar la página sin conexión nunca pierde una edición que el servidor aún no ha confirmado.
-- Se guarda un registro por op: una pulsación cuesta lo mismo en un documento de 10 caracteres que en uno de 100.000 ([`IdbStore`](apps/web/src/storage/IdbStore.ts)).
-- Las pestañas comparten el log con tres reglas de fusión:
-  - una op confirmada nunca vuelve a quedar pendiente;
-  - las ops que llegan del servidor cuentan como confirmadas;
-  - la marca de entrega solo crece.
-- Cada pestaña escribe con un id de réplica nuevo, así que dos pestañas abiertas nunca pueden generar el mismo id de op.
+**Save before sending.**
+- A local edit is written to IndexedDB before it is sent. Reloading the page offline never loses an edit the server hasn't acknowledged yet.
+- Each op is its own record: a keystroke costs the same in a 10-character document as in a 100,000-character one ([`IdbStore`](apps/web/src/storage/IdbStore.ts)).
+- Tabs share the log under three merge rules:
+  - an acknowledged op never becomes pending again;
+  - ops that come from the server count as acknowledged;
+  - the delivery mark only grows.
+- Each tab writes with a new replica id, so two open tabs can never generate the same op id.
 
-**Sin carreras entre la puesta al día y el tráfico en vivo.**
-- En cada documento, el catch-up y la difusión de ops nuevas se ejecutan bajo el mismo bloqueo.
-- La asignación de `seq` se serializa con un bloqueo de fila del documento.
-- Si un cliente falla a mitad de la difusión, se le desconecta sin bloquear la entrega a los demás.
+**No races between catch-up and live traffic.**
+- Within each document, catch-up and the broadcast of new ops run under the same lock.
+- `seq` assignment is serialised with a row lock on the document.
+- If a client fails in the middle of a broadcast, it is disconnected without holding up delivery to the others.
 
-**Límites pensados para una demo pública:**
-- 500 ops por lote y 64 KiB por mensaje;
-- 5 MiB de ops por documento;
-- 20 mensajes/s por conexión, con *token bucket* tanto en el cliente como en el servidor;
-- páginas de catch-up limitadas por número de ops y por bytes;
-- reconexión con *backoff* exponencial con *jitter*, hasta un máximo de 10 s;
-- los documentos inactivos se borran a los 7 días.
+**Limits designed for a public demo:**
+- 500 ops per batch and 64 KiB per message;
+- 5 MiB of ops per document;
+- 20 messages/s per connection, with a token bucket on both client and server;
+- catch-up pages limited by number of ops and by bytes;
+- reconnection with exponential backoff and jitter, up to 10 s;
+- inactive documents are deleted after 7 days.
 
-## Protocolo
+## Protocol
 
-| Dirección | Mensaje | Contenido |
+| Direction | Message | Contents |
 | --- | --- | --- |
-| C → S | `hello` | `doc`, `replica`, `lastSeq` (marca de entrega) |
-| S → C | `catchup` | `ops: [{seq, op}]`, `headSeq`, `done` (paginado) |
+| C → S | `hello` | `doc`, `replica`, `lastSeq` (delivery mark) |
+| S → C | `catchup` | `ops: [{seq, op}]`, `headSeq`, `done` (paged) |
 | C → S | `ops` | `Op[]` |
-| S → C | `ack` | `opIds` de todo el lote, duplicados incluidos |
-| S → C | `ops` | `[{seq, op}]`, difusión al resto de sesiones |
+| S → C | `ack` | `opIds` of the whole batch, duplicates included |
+| S → C | `ops` | `[{seq, op}]`, broadcast to the other sessions |
 | S → C | `error` | `BAD_MESSAGE` · `NO_HELLO` · `LIMIT_EXCEEDED` · `DOC_NOT_FOUND` |
 
 ## Tests
 
-- **Tests de propiedades** ([fast-check](https://fast-check.dev/)). Cada propiedad ejecuta 500 historias aleatorias con 2–5 réplicas, en las que las ops se entregan desordenadas, duplicadas y sincronizadas a medias. Las propiedades son tres:
-  - convergencia;
-  - convergencia con emojis y tildes;
-  - no intercalado al escribir a la vez.
-- **Tests de integración del servidor** contra PostgreSQL real con Testcontainers. Cubren:
-  - deduplicación y `seq` contiguos;
-  - 8 hilos escribiendo a la vez en el mismo documento;
-  - catch-up paginado;
-  - mensajes malformados y todos los límites.
-- **Tests end-to-end** con Playwright contra la imagen Docker:
-  - dos navegadores que editan sin conexión y convergen;
-  - recargar la página sin red;
-  - recuperar lo pendiente de una pestaña cerrada;
-  - el escenario guiado de la demo;
-  - una reconexión que retoma desde su marca.
-- **Tests de regresión de rendimiento.** La puesta al día de 10.000 ops, en orden y al revés, debe tardar menos de 2 s, y una pulsación debe escribir solo la op nueva.
+- **Property-based tests** ([fast-check](https://fast-check.dev/)). Each property runs 500 random histories with 2–5 replicas, in which ops arrive out of order, duplicated and half synced. There are three properties:
+  - convergence;
+  - convergence with emoji and accented characters;
+  - no interleaving when typing at the same time.
+- **Server integration tests** against a real PostgreSQL with Testcontainers. They cover:
+  - deduplication and contiguous `seq`s;
+  - 8 threads writing to the same document at once;
+  - paged catch-up;
+  - malformed messages and every limit.
+- **End-to-end tests** with Playwright against the Docker image:
+  - two browsers that edit offline and converge;
+  - reloading the page with no network;
+  - recovering what a closed tab left pending;
+  - the demo's guided scenario;
+  - a reconnection that resumes from its mark.
+- **Performance regression tests.** Catching up on 10,000 ops, in order and in reverse, must take under 2 s, and a keystroke must write only the new op.
 
-El CI lo ejecuta todo en cada push.
+CI runs all of them on every push.
 
-### Números
+### Numbers
 
-Medido con Node 24 en un portátil. La puesta al día corresponde a un documento escrito pulsación a pulsación, con el editor abierto.
+Measured with Node 24 on a laptop. Catch-up is for a document typed keystroke by keystroke, with the editor open.
 
 | | |
 | --- | ---: |
-| Inserción local en mitad de un documento de 100.000 caracteres | 6 ms |
-| Op remota aplicada en mitad de un documento de 100.000 caracteres | 0,03 ms |
-| Puesta al día de 10.000 ops con el editor abierto | 141 ms |
-| La misma puesta al día aplicando op a op (primera versión) | ≈ 15 s |
+| Local insertion in the middle of a 100,000-character document | 6 ms |
+| Remote op applied in the middle of a 100,000-character document | 0.03 ms |
+| Catching up on 10,000 ops with the editor open | 141 ms |
+| The same catch-up applied op by op (first version) | ≈ 15 s |
 
-## Ejecutarlo
+## Running it
 
 ```bash
-docker compose up --build        # app en http://localhost:8080
+docker compose up --build        # app at http://localhost:8080
 ```
 
-Si el puerto 8080 está ocupado, usa `WEFT_PORT=18081`.
+If port 8080 is taken, set `WEFT_PORT=18081`.
 
-Para desarrollar necesitas Node 24, pnpm, Docker y un JDK. El wrapper de Gradle descarga el JDK 21 si hace falta.
+For development you need Node 24, pnpm, Docker and a JDK. The Gradle wrapper downloads JDK 21 if needed.
 
 ```bash
 pnpm install
-pnpm lint && pnpm -r test                     # tests unitarios y de propiedades (CRDT + web)
-(cd server && ./gradlew test)                 # tests del servidor (necesita Docker)
+pnpm lint && pnpm -r test                     # unit and property-based tests (CRDT + web)
+(cd server && ./gradlew test)                 # server tests (needs Docker)
 docker compose up -d --build && pnpm --filter e2e test:e2e
 ```
 
-## Estructura del repositorio
+## Repository layout
 
 ```text
-packages/crdt   CRDT Fugue: árbol, búfer causal, aplicación por lotes, tests, benchmarks
-apps/web        React + Vite + CodeMirror 6: cliente de sync, almacén IndexedDB, demo, inspector
-server          Spring Boot: protocolo WebSocket, almacén de ops, límites, limpieza
-e2e             Tests de Playwright contra la imagen Docker
+packages/crdt   Fugue CRDT: tree, causal buffer, batched application, tests, benchmarks
+apps/web        React + Vite + CodeMirror 6: sync client, IndexedDB store, demo, inspector
+server          Spring Boot: WebSocket protocol, op store, limits, cleanup
+e2e             Playwright tests against the Docker image
 ```
 
-## Siguientes pasos
+## Next steps
 
-- Varias instancias del servidor coordinadas con Redis pub/sub, con pruebas de carga en k6.
-- Cursores y selecciones de los demás usuarios.
-- Compactación de lápidas.
-- Un árbol indexado (*order-statistic tree*) para ediciones locales en O(log n).
+- Several server instances coordinated through Redis pub/sub, with k6 load tests.
+- Other users' cursors and selections.
+- Tombstone compaction.
+- An order-statistic tree for O(log n) local edits.
 
-## Licencia
+## License
 
 [MIT](LICENSE) © 2026 Miquel Manzano
